@@ -1,33 +1,25 @@
-import os
-import io
-import re
 import json
-import requests
-from flask import Flask, request, jsonify, Response
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
-
-app = Flask(__name__)
+import re
+import urllib.request
+import urllib.parse
+from http.server import BaseHTTPRequestHandler
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; RedditDriveSync/2.0)"
 }
 
-# ─── REDDIT POST FETCHER ──────────────────────────────────
 def fetch_post(post_url):
     clean = post_url.split("?")[0].rstrip("/")
     json_url = clean + ".json"
     try:
-        r = requests.get(json_url, headers=HEADERS, timeout=15)
-        if r.status_code == 200:
-            data = r.json()
+        req = urllib.request.Request(json_url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode())
             return data[0]["data"]["children"][0]["data"]
     except Exception as e:
         print(f"Failed to fetch post: {e}")
     return None
 
-# ─── MEDIA EXTRACTOR (single file only, no galleries) ────
 def extract_single_media(post):
     if not post:
         return None, None
@@ -44,7 +36,7 @@ def extract_single_media(post):
     if crossposts:
         return extract_single_media(crossposts[0])
 
-    # Direct image/gif/video URL
+    # Direct URL
     url = post.get("url", "")
     if url:
         lower = url.lower().split("?")[0]
@@ -64,7 +56,7 @@ def extract_single_media(post):
         if "i.redd.it" in url:
             return url, "image/jpeg"
 
-    # Text post — return as plain text
+    # Text post
     selftext = post.get("selftext", "").strip()
     if selftext:
         content = (
@@ -76,82 +68,93 @@ def extract_single_media(post):
         )
         return content, "text/plain"
 
-    # External link — save as text
+    # External link
     if url:
         content = (
             f"Title: {post.get('title','')}\n"
             f"Subreddit: r/{post.get('subreddit','')}\n"
             f"Link: {url}\n"
             f"Reddit: https://reddit.com{post.get('permalink','')}\n"
-            f"Score: {post.get('score', 0)}\n"
         )
         return content, "text/plain"
 
     return None, None
 
-# ─── /file ENDPOINT ───────────────────────────────────────
-# IFTTT calls this URL directly in the "File URL" field.
-# This endpoint fetches the Reddit post, resolves the media,
-# downloads it, and streams the raw bytes back to IFTTT.
-# IFTTT then uploads those bytes straight to Google Drive.
-#
-# Usage in IFTTT Drive action → File URL field:
-#   https://yourapp.vercel.app/file?url={{PostURL}}
-@app.route("/file", methods=["GET"])
-def file_proxy():
-    post_url = request.args.get("url", "").strip()
-    if not post_url:
-        return Response("Missing url parameter", status=400)
-
-    print(f"Resolving: {post_url[:80]}")
-
-    post = fetch_post(post_url)
-    media_url, mime_type = extract_single_media(post)
-
-    if not media_url:
-        return Response("No media found", status=404)
-
-    # Text content — return directly
-    if mime_type == "text/plain":
-        return Response(
-            media_url,  # contains the text content
-            mimetype="text/plain",
-            headers={"Content-Disposition": "attachment; filename=post.txt"}
-        )
-
-    # Download the media and stream back to IFTTT
+def download(url):
     try:
-        r = requests.get(
-            media_url,
-            headers={**HEADERS, "Referer": "https://www.reddit.com/"},
-            timeout=30
+        req = urllib.request.Request(
+            url,
+            headers={**HEADERS, "Referer": "https://www.reddit.com/"}
         )
-        if r.status_code != 200:
-            return Response(f"Failed to fetch media: HTTP {r.status_code}", status=502)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+    except Exception as e:
+        print(f"Download error: {e}")
+    return None
 
-        # Pick a good filename extension
+class handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+
+        # Health check
+        if parsed.path == "/" or not parsed.path.startswith("/file"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "running", "service": "Reddit Drive Sync v3"}).encode())
+            return
+
+        # /file?url=...
+        url_list = params.get("url", [])
+        if not url_list:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"Missing url parameter")
+            return
+
+        post_url = url_list[0]
+        print(f"Resolving: {post_url[:80]}")
+
+        post = fetch_post(post_url)
+        media_url, mime_type = extract_single_media(post)
+
+        if not media_url:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"No media found")
+            return
+
+        # Text content
+        if mime_type == "text/plain":
+            body = media_url.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Disposition", "attachment; filename=post.txt")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # Download and stream media
+        file_bytes = download(media_url)
+        if not file_bytes:
+            self.send_response(502)
+            self.end_headers()
+            self.wfile.write(b"Failed to download media")
+            return
+
         ext_map = {
             "image/jpeg": "jpg", "image/png": "png",
-            "image/gif": "gif", "image/webp": "webp",
-            "video/mp4": "mp4", "text/plain": "txt"
+            "image/gif": "gif", "image/webp": "webp", "video/mp4": "mp4"
         }
-        ext      = ext_map.get(mime_type, "jpg")
-        title    = (post or {}).get("title", "post")
+        ext = ext_map.get(mime_type, "jpg")
+        title = (post or {}).get("title", "post")
         filename = re.sub(r'[\\/*?:"<>|]', "-", title)[:60].strip() + f".{ext}"
 
-        return Response(
-            r.content,
-            mimetype=mime_type,
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
-        )
-    except Exception as e:
-        print(f"Proxy error: {e}")
-        return Response(f"Error: {e}", status=500)
-
-# ─── HEALTH CHECK ─────────────────────────────────────────
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({"status": "running", "service": "Reddit Drive Sync v3"}), 200
-
-if __name__ == "__main__":
-    app.run(debug=False, host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+        self.send_response(200)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Disposition", f"attachment; filename={filename}")
+        self.send_header("Content-Length", str(len(file_bytes)))
+        self.end_headers()
+        self.wfile.write(file_bytes)
