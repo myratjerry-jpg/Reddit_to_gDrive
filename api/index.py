@@ -5,16 +5,21 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; RedditDriveSync/2.0)"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/html,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 def fetch_post(post_url):
     clean = post_url.split("?")[0].rstrip("/")
     json_url = clean + ".json"
+    print(f"Fetching: {json_url}")
     try:
         req = urllib.request.Request(json_url, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode())
+            raw = r.read().decode()
+            print(f"Raw response (first 300): {raw[:300]}")
+            data = json.loads(raw)
             return data[0]["data"]["children"][0]["data"]
     except Exception as e:
         print(f"Failed to fetch post: {e}")
@@ -23,6 +28,11 @@ def fetch_post(post_url):
 def extract_single_media(post):
     if not post:
         return None, None
+
+    print(f"Post keys: {list(post.keys())}")
+    print(f"post_hint: {post.get('post_hint')}")
+    print(f"url: {post.get('url')}")
+    print(f"is_gallery: {post.get('is_gallery')}")
 
     # Reddit video
     media = post.get("secure_media") or post.get("media")
@@ -35,6 +45,25 @@ def extract_single_media(post):
     crossposts = post.get("crosspost_parent_list", [])
     if crossposts:
         return extract_single_media(crossposts[0])
+
+    # Reddit gallery — pick the first image
+    if post.get("is_gallery") and post.get("media_metadata"):
+        metadata = post["media_metadata"]
+        # gallery_data gives ordered list of image IDs
+        gallery_data = post.get("gallery_data", {})
+        items = gallery_data.get("items", [])
+        # Fall back to unordered keys if gallery_data missing
+        ids = [item["media_id"] for item in items] if items else list(metadata.keys())
+        for media_id in ids:
+            item = metadata.get(media_id, {})
+            if item.get("status") != "valid":
+                continue
+            mime = item.get("m", "image/jpeg")
+            ext_map = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+            ext = ext_map.get(mime, "jpg")
+            img_url = f"https://i.redd.it/{media_id}.{ext}"
+            return img_url, mime
+        return None, None
 
     # Direct URL
     url = post.get("url", "")
@@ -54,6 +83,12 @@ def extract_single_media(post):
             img_id = url.split("/")[-1].split(".")[0]
             return f"https://i.imgur.com/{img_id}.jpg", "image/jpeg"
         if "i.redd.it" in url:
+            # Detect type from extension or default jpeg
+            ext = url.lower().split(".")[-1]
+            mime_map = {"png": "image/png", "gif": "image/gif", "webp": "image/webp"}
+            return url, mime_map.get(ext, "image/jpeg")
+        # preview.redd.it images
+        if "preview.redd.it" in url:
             return url, "image/jpeg"
 
     # Text post
@@ -98,14 +133,57 @@ class handler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
 
         # Health check
-        if parsed.path == "/" or not parsed.path.startswith("/file"):
+        if parsed.path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"status": "running", "service": "Reddit Drive Sync v3"}).encode())
+            self.wfile.write(json.dumps({"status": "running", "service": "Reddit Drive Sync v4"}).encode())
+            return
+
+        # /debug?url=... — returns JSON metadata without downloading, useful for diagnosing
+        if parsed.path.startswith("/debug"):
+            url_list = params.get("url", [])
+            if not url_list:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"Missing url parameter")
+                return
+            post = fetch_post(url_list[0])
+            if not post:
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Could not fetch post"}).encode())
+                return
+            # Return safe subset of post data
+            debug_info = {
+                "title": post.get("title"),
+                "subreddit": post.get("subreddit"),
+                "url": post.get("url"),
+                "post_hint": post.get("post_hint"),
+                "is_gallery": post.get("is_gallery"),
+                "has_media": bool(post.get("secure_media") or post.get("media")),
+                "has_media_metadata": bool(post.get("media_metadata")),
+                "gallery_item_count": len((post.get("gallery_data") or {}).get("items", [])),
+                "selftext_length": len(post.get("selftext", "")),
+                "resolved_url": extract_single_media(post)[0],
+                "resolved_mime": extract_single_media(post)[1],
+            }
+            body = json.dumps(debug_info, indent=2).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         # /file?url=...
+        if not parsed.path.startswith("/file"):
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
+            return
+
         url_list = params.get("url", [])
         if not url_list:
             self.send_response(400)
@@ -121,8 +199,9 @@ class handler(BaseHTTPRequestHandler):
 
         if not media_url:
             self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
             self.end_headers()
-            self.wfile.write(b"No media found")
+            self.wfile.write(b"No media found. Try /debug?url=... for details.")
             return
 
         # Text content
@@ -140,6 +219,7 @@ class handler(BaseHTTPRequestHandler):
         file_bytes = download(media_url)
         if not file_bytes:
             self.send_response(502)
+            self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"Failed to download media")
             return
